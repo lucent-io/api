@@ -2,18 +2,20 @@ import logging
 from datetime import datetime
 from typing import List, Optional
 
+from pydantic import TypeAdapter
 from sqlalchemy import select, delete, update, func, cast
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domain.models.event import BaseEvent
+from app.domain.models.event import BaseEvent, Event, MessageEvent
 from app.domain.models.file import File
 from app.domain.models.memory import Memory
 from app.domain.models.session import Session, SessionStatus
 from app.domain.repositories.session_repository import SessionRepository
-from app.infrastructure.models import SessionModel
+from app.infrastructure.models import MessageModel, SessionEventModel, SessionModel
 
 logger = logging.getLogger(__name__)
+event_adapter = TypeAdapter(Event)
 
 
 class DBSessionRepository(SessionRepository):
@@ -34,6 +36,9 @@ class DBSessionRepository(SessionRepository):
         if not record:
             record = SessionModel.from_domain(session)
             self.db_session.add(record)
+            await self.db_session.flush()
+            for event in session.events:
+                await self.add_event(session.id, event)
             return
 
         # 3.会话存在则更新会话
@@ -63,7 +68,52 @@ class DBSessionRepository(SessionRepository):
         record = result.scalar_one_or_none()
 
         # 2.判断会话记录是否存在并返回
-        return record.to_domain() if record is not None else None
+        if record is None:
+            return None
+
+        session = record.to_domain()
+        session.events = await self._get_events(session_id)
+        return session
+
+    async def _get_events(self, session_id: str) -> List[Event]:
+        """Load messages and execution events, then rebuild the original timeline."""
+        message_result = await self.db_session.execute(
+            select(MessageModel)
+            .where(MessageModel.session_id == session_id)
+            .order_by(MessageModel.sequence)
+        )
+        event_result = await self.db_session.execute(
+            select(SessionEventModel)
+            .where(SessionEventModel.session_id == session_id)
+            .order_by(SessionEventModel.sequence)
+        )
+
+        serialized_events = []
+        for message in message_result.scalars().all():
+            serialized_events.append((
+                message.sequence,
+                {
+                    "id": message.event_id,
+                    "type": "message",
+                    "created_at": message.created_at,
+                    "role": message.role,
+                    "message": message.content,
+                    "attachments": message.attachments,
+                },
+            ))
+        for event in event_result.scalars().all():
+            serialized_events.append((
+                event.sequence,
+                {
+                    "id": event.event_id,
+                    "type": event.event_type,
+                    "created_at": event.created_at,
+                    **event.payload,
+                },
+            ))
+
+        serialized_events.sort(key=lambda item: item[0])
+        return [event_adapter.validate_python(data) for _, data in serialized_events]
 
     async def delete_by_id(self, session_id: str) -> None:
         """根据传递的id删除会话"""
@@ -105,23 +155,48 @@ class DBSessionRepository(SessionRepository):
             raise ValueError(f"会话[{session_id}]不存在，请核实后重试")
 
     async def add_event(self, session_id: str, event: BaseEvent) -> None:
-        """往会话中新增事件"""
-        # 1.将event序列化为json
-        event_data = event.model_dump(mode="json")
-
-        # 2.构建原子更新语句并执行
-        stmt = (
+        """Persist a visible message or a task execution event."""
+        # A single counter preserves the original order across both tables.
+        sequence_stmt = (
             update(SessionModel)
             .where(SessionModel.id == session_id)
             .values(
-                events=func.coalesce(SessionModel.events, cast([], JSONB)) + cast([event_data], JSONB),
+                next_sequence=SessionModel.next_sequence + 1,
             )
+            .returning(SessionModel.next_sequence, SessionModel.user_id, SessionModel.task_id)
         )
-        result = await self.db_session.execute(stmt)
+        result = await self.db_session.execute(sequence_stmt)
+        sequence_row = result.one_or_none()
 
-        # 3.检查是否新增成功
-        if result.rowcount == 0:
+        if sequence_row is None:
             raise ValueError(f"会话[{session_id}]不存在，请核实后重试")
+
+        sequence, user_id, task_id = sequence_row
+        if isinstance(event, MessageEvent):
+            self.db_session.add(MessageModel(
+                event_id=event.id,
+                session_id=session_id,
+                user_id=user_id if event.role == "user" else None,
+                role=event.role,
+                content=event.message,
+                content_type="text",
+                status="completed",
+                attachments=[attachment.model_dump(mode="json") for attachment in event.attachments],
+                metadata_={},
+                sequence=sequence,
+                created_at=event.created_at,
+            ))
+            return
+
+        self.db_session.add(SessionEventModel(
+            event_id=event.id,
+            session_id=session_id,
+            task_id=task_id,
+            sequence=sequence,
+            event_type=event.type,
+            payload=event.model_dump(mode="json", exclude={"id", "type", "created_at"}),
+            created_at=event.created_at,
+        ))
 
     async def add_file(self, session_id: str, file: File) -> None:
         """往会话中新增文件"""
