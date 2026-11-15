@@ -139,7 +139,10 @@ async def get_agent_service(
     app_config = await app_config_service.get_app_config()
 
     # 2.构建依赖实例
-    llm = OpenAILLM(app_config.llm_config)
+    llm = OpenAILLM(
+        app_config.llm_config,
+        request_timeout=app_config.agent_config.event_timeout_seconds,
+    )
     file_storage = CosFileStorage(
         bucket=settings.cos_bucket,
         cos=cos,
@@ -224,7 +227,10 @@ async def get_agent_service_cos(
     app_config = await app_config_service.get_app_config()
 
     # 2.构建依赖实例
-    llm = OpenAILLM(app_config.llm_config)
+    llm = OpenAILLM(
+        app_config.llm_config,
+        request_timeout=app_config.agent_config.event_timeout_seconds,
+    )
     file_storage = CosFileStorage(
         bucket=settings.cos_bucket,
         cos=cos,

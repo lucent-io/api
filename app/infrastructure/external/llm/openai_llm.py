@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 class OpenAILLM(LLM):
     """基于OpenAI SDK/兼容OpenAI格式的LLM调用类"""
 
-    def __init__(self, llm_config: LLMConfig, request_timeout: int = 3600, **kwargs) -> None:
+    def __init__(self, llm_config: LLMConfig, request_timeout: float = 60, **kwargs) -> None:
         """构造函数，完成异步OpenAI客户端的创建和参数初始化"""
         # 1.初始化异步客户端
         self._client = AsyncOpenAI(

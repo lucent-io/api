@@ -55,6 +55,7 @@ class AgentTaskRunner(TaskRunner):
         """构造函数，完成Agent任务运行器的创建"""
         self._uow_factory = uow_factory
         self._uow = uow_factory()
+        self._agent_config = agent_config
         self._session_id = session_id
         self._sandbox = sandbox
         self._mcp_config = mcp_config
@@ -328,8 +329,22 @@ class AgentTaskRunner(TaskRunner):
             yield ErrorEvent(error="空消息错误")
             return
 
-        # 2.调用流并运行获取事件信息
-        async for event in self._flow.invoke(message):
+        # 2.逐条获取流事件。任何环节长时间没有新事件时主动结束，避免页面无限等待。
+        flow_events = self._flow.invoke(message)
+        while True:
+            try:
+                event = await asyncio.wait_for(
+                    anext(flow_events),
+                    timeout=self._agent_config.event_timeout_seconds,
+                )
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError as exc:
+                timeout = self._agent_config.event_timeout_seconds
+                raise RuntimeError(
+                    f"任务连续 {timeout:g} 秒没有产生新进度，已自动停止，请检查模型或外部服务连接"
+                ) from exc
+
             # 3.判断是否为工具事件，如果是则额外处理
             if isinstance(event, ToolEvent):
                 await self._handle_tool_event(event)

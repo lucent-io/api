@@ -37,6 +37,7 @@ class AgentConfig(BaseModel):
     max_retries: int = Field(default=3, gt=1, lt=10)  # 最大重试次数
     max_search_results: int = Field(default=10, gt=1, lt=30)  # 最大搜索结果条数
     reflection_interval: int = Field(default=5, ge=0, lt=100)  # ReAct工具循环反思间隔，0表示关闭
+    event_timeout_seconds: float = Field(default=60, gt=0, le=600)  # 相邻进度事件最大等待时间（秒）
     task_timeout_seconds: int = Field(default=600, gt=0, lt=3600)  # 任务级超时时间（秒）
     enable_early_completion: bool = Field(default=True)  # 是否启用提前完成检测
     context_window: int = Field(default=65536, gt=0)  # 模型上下文窗口token数（DeepSeek ~64K），用于记忆预算计算
