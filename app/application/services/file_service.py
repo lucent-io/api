@@ -22,18 +22,18 @@ class FileService:
         self._uow = uow_factory()
 
     async def upload_file(self, upload_file: UploadFile, user_id: str, session_id: Optional[str] = None) -> File:
-        """将传递的文件上传到阿里云oss并记录上传数据"""
-        file = await self.file_storage.upload_file(upload_file=upload_file)
-        file.user_id = user_id
-
-        async with self._uow:
-            await self._uow.file.save(file)
-
+        """先检查会话归属，再上传文件并记录元数据。"""
         if session_id:
             async with self._uow:
                 session = await self._uow.session.get_by_id(session_id)
                 if not session or session.user_id != user_id:
                     raise NotFoundError("该会话不存在，请核实后重试")
+
+        file = await self.file_storage.upload_file(upload_file=upload_file)
+        file.user_id = user_id
+        async with self._uow:
+            await self._uow.file.save(file)
+            if session_id:
                 await self._uow.session.add_file(session_id, file)
 
         return file

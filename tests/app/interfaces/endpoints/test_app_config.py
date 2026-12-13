@@ -19,11 +19,18 @@ class TestAppConfig:
         assert "model_name" in data["data"]
         assert "base_url" in data["data"]
 
-    def test_update_llm_config(self, client, api_url: str):
+    def test_update_llm_config(self, client, api_url: str, monkeypatch):
         """测试 POST /api/app-config/llm"""
+        from app.application.services.app_config_service import AppConfigService
+
+        async def available(*_):
+            return True
+
+        monkeypatch.setattr(AppConfigService, "_test_llm_config", available)
         payload = {
             "base_url": "https://api.deepseek.com",
             "model_name": "deepseek-reasoner",
+            "api_key": "test-only-model-key",
             "temperature": 0.7,
             "max_tokens": 8192,
         }
@@ -33,6 +40,7 @@ class TestAppConfig:
         data = response.json()
         assert data["code"] == 200
         assert data["data"]["model_name"] == "deepseek-reasoner"
+        assert data["data"]["api_key"] == ""
 
     def test_get_agent_config(self, client, api_url: str):
         """测试 GET /api/app-config/agent"""

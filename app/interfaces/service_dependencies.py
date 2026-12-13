@@ -9,9 +9,10 @@ from app.application.services.auth_service import AuthService
 from app.application.services.file_service import FileService
 from app.application.services.session_service import SessionService
 from app.application.services.status_service import StatusService
+from app.domain.external.file_storage import FileStorage
 from app.domain.models.user import User
 from app.infrastructure.external.file_storage.cos_file_storage import CosFileStorage
-from app.infrastructure.external.file_storage.oss_file_storage import OssFileStorage
+from app.infrastructure.external.file_storage.local_file_storage import LocalFileStorage
 from app.infrastructure.external.health_checker.postgres_health_checker import PostgresHealthChecker
 from app.infrastructure.external.health_checker.redis_health_checker import RedisHealthChecker
 from app.infrastructure.external.json_parser.repair_json_parser import RepairJSONParser
@@ -26,7 +27,6 @@ from app.domain.services.memory.memory_summarizer import MemorySummarizer
 from app.infrastructure.external.embedder.openai_embedder import OpenAIEmbedder
 from app.infrastructure.memory.db_memory_batch_writer import DBMemoryBatchWriter
 from app.infrastructure.storage.cos import Cos, get_cos
-from app.infrastructure.storage.oss import Oss, get_oss
 from app.infrastructure.storage.postgres import get_db_session, get_uow
 from app.infrastructure.storage.redis import RedisClient, get_redis
 from core.config import get_settings
@@ -86,35 +86,17 @@ def get_auth_service() -> AuthService:
     return AuthService(uow_factory=get_uow)
 
 
-def get_file_service(
-        oss: Oss = Depends(get_oss)
-) -> FileService:
-    # 1.初始化文件仓库和文件存储桶
-    file_storage = OssFileStorage(
-        bucket=settings.oss_bucket,
-        oss=oss,
-        uow_factory=get_uow,
-    )
-
-    # 2.构建服务并返回
-    return FileService(
-        uow_factory=get_uow,
-        file_storage=file_storage,
-    )
-
-
-def get_file_service_cos(
-        cos: Cos = Depends(get_cos)
-) -> FileService:
-    """使用腾讯云COS的文件服务"""
-    # 1.初始化文件仓库和文件存储桶
-    file_storage = CosFileStorage(
+def get_file_storage(cos: Cos = Depends(get_cos)) -> FileStorage:
+    if settings.file_storage_backend == "local":
+        return LocalFileStorage(settings.local_storage_dir, uow_factory=get_uow)
+    return CosFileStorage(
         bucket=settings.cos_bucket,
         cos=cos,
         uow_factory=get_uow,
     )
 
-    # 2.构建服务并返回
+
+def get_file_service(file_storage: FileStorage = Depends(get_file_storage)) -> FileService:
     return FileService(
         uow_factory=get_uow,
         file_storage=file_storage,
@@ -126,7 +108,7 @@ def get_session_service() -> SessionService:
 
 
 async def get_agent_service(
-        cos: Cos = Depends(get_cos),
+        file_storage: FileStorage = Depends(get_file_storage),
         current_user: User = Depends(get_current_user),
 ) -> AgentService:
     # 1.获取应用配置信息(读取配置需要实时获取,所以不配置缓存)
@@ -143,12 +125,6 @@ async def get_agent_service(
         app_config.llm_config,
         request_timeout=app_config.agent_config.event_timeout_seconds,
     )
-    file_storage = CosFileStorage(
-        bucket=settings.cos_bucket,
-        cos=cos,
-        uow_factory=get_uow,
-    )
-
     # 3.创建记忆压缩器 + 情景记忆服务
     memory_compactor, episodic_memory_service = _build_memory_services(app_config, llm)
 
@@ -210,49 +186,3 @@ def _build_memory_services(app_config, llm):
     )
 
     return memory_compactor, episodic_memory_service
-
-
-async def get_agent_service_cos(
-        cos: Cos = Depends(get_cos),
-        current_user: User = Depends(get_current_user),
-) -> AgentService:
-    """使用腾讯云COS的Agent服务"""
-    # 1.获取应用配置信息(读取配置需要实时获取,所以不配置缓存)
-    app_config_repository = FileAppConfigRepository(config_path=settings.app_config_filepath)
-    app_config_service = AppConfigService(
-        app_config_repository=app_config_repository,
-        uow_factory=get_uow,
-        user_id=current_user.id,
-    )
-    app_config = await app_config_service.get_app_config()
-
-    # 2.构建依赖实例
-    llm = OpenAILLM(
-        app_config.llm_config,
-        request_timeout=app_config.agent_config.event_timeout_seconds,
-    )
-    file_storage = CosFileStorage(
-        bucket=settings.cos_bucket,
-        cos=cos,
-        uow_factory=get_uow,
-    )
-
-    # 3.创建记忆压缩器 + 情景记忆服务
-    memory_compactor, episodic_memory_service = _build_memory_services(app_config, llm)
-
-    # 4.实例Agent服务并返回
-    return AgentService(
-        uow_factory=get_uow,
-        llm=llm,
-        agent_config=app_config.agent_config,
-        mcp_config=app_config.mcp_config,
-        a2a_config=app_config.a2a_config,
-        sandbox_cls=DockerSandbox,
-        task_cls=RedisStreamTask,
-        json_parser=RepairJSONParser(),
-        search_engine=BingSearchEngine(),
-        file_storage=file_storage,
-        memory_batch_writer=get_memory_batch_writer(),
-        memory_compactor=memory_compactor,
-        episodic_memory_service=episodic_memory_service,
-    )

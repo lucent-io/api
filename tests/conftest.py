@@ -4,9 +4,9 @@
 测试公共fixture
 """
 import os
-import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 # 禁用系统代理，避免 httpx 在测试过程中误走失效的 SOCKS/HTTP 代理
@@ -58,7 +58,7 @@ def _is_server_ready(url: str, timeout: float = 1.0) -> bool:
         c = Client(base_url=url, timeout=timeout)
         r = c.get("/api/status")
         c.close()
-        return r.status_code == 200
+        return r.status_code == 200 and r.json().get("code") == 200
     except Exception:
         return False
 
@@ -89,13 +89,7 @@ def running_server():
 
     # 准备启动命令：使用当前 Python 解释器对应的 uvicorn
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    venv_python = sys.executable
-    # 优先使用项目虚拟环境中的 uvicorn
-    venv_uvicorn = os.path.join(project_root, ".venv", "bin", "uvicorn")
-    if os.path.exists(venv_uvicorn):
-        cmd = [venv_uvicorn]
-    else:
-        cmd = [venv_python, "-m", "uvicorn"]
+    cmd = [sys.executable, "-m", "uvicorn"]
 
     cmd.extend([
         "app.main:app",
@@ -117,47 +111,29 @@ def running_server():
         "no_proxy": "*",
     })
 
-    process = subprocess.Popen(
-        cmd,
-        cwd=project_root,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-
-    # 等待服务就绪，最多 60 秒
-    deadline = time.time() + 60
-    ready = False
-    while time.time() < deadline:
-        if process.poll() is not None:
-            break
-        if _is_server_ready(base_url, timeout=2.0):
-            ready = True
-            break
-        time.sleep(1)
-
-    if not ready:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-        stdout, stderr = process.communicate(timeout=5)
-        raise RuntimeError(
-            f"无法启动本地服务 {base_url}\n"
-            f"STDOUT: {stdout.decode('utf-8', errors='ignore')}\n"
-            f"STDERR: {stderr.decode('utf-8', errors='ignore')}"
+    # A pipe with no reader can block the server after enough requests.
+    with tempfile.TemporaryFile() as server_log:
+        process = subprocess.Popen(
+            cmd, cwd=project_root, env=env, stdout=server_log, stderr=subprocess.STDOUT,
         )
-
-    try:
-        yield base_url
-    finally:
-        process.terminate()
         try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
+            deadline = time.monotonic() + 60
+            while process.poll() is None and time.monotonic() < deadline:
+                if _is_server_ready(base_url, timeout=2.0):
+                    yield base_url
+                    return
+                time.sleep(1)
+            server_log.seek(0)
+            log = server_log.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"无法启动本地服务 {base_url}\n{log}")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
 
 
 @pytest.fixture(scope="session")

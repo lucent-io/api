@@ -8,30 +8,21 @@ from pathlib import Path
 
 import pytest
 
-from app.infrastructure.storage.cos import get_cos
+from app.infrastructure.external.file_storage.local_file_storage import LocalFileStorage
+from app.infrastructure.storage.postgres import get_uow
+from app.interfaces.service_dependencies import get_file_storage
 
 
 class TestFiles:
     """文件上传/下载/信息查询接口测试"""
 
     @pytest.fixture(autouse=True)
-    def skip_if_cos_not_configured(self):
-        """
-        如果本地未完整配置腾讯云 COS（region/secret_id/secret_key/bucket），
-        则跳过文件相关测试，避免上传时因 bucket 为空抛出异常。
-        """
-        cos = get_cos()
-        settings = cos._settings
-        missing = [
-            field
-            for field in ("cos_region", "cos_secret_id", "cos_secret_key", "cos_bucket")
-            if not getattr(settings, field, None)
-        ]
-        if cos._client is None or missing:
-            pytest.skip(
-                f"腾讯云 COS 配置不完整（缺少: {', '.join(missing) or 'client 未初始化'}），"
-                "跳过文件接口测试"
-            )
+    def use_local_storage(self, client, tmp_path, monkeypatch):
+        """Use a real temporary disk instead of a billed bucket for endpoint coverage."""
+        monkeypatch.setitem(
+            client.app.dependency_overrides, get_file_storage,
+            lambda: LocalFileStorage(str(tmp_path), uow_factory=get_uow),
+        )
 
     def _upload_file(self, client, api_url: str) -> str:
         """辅助方法：上传文件并返回 file_id"""
@@ -73,3 +64,4 @@ class TestFiles:
         response = client.get(f"{api_url}/files/{file_id}/download")
         assert response.status_code == 200
         assert response.headers.get("content-disposition") is not None
+        assert response.content == b"Hello Faber"

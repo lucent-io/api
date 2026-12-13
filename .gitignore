@@ -10,3 +10,6 @@ wheels/
 .venv
 .env
 .idea
+.env.production
+config.yaml
+config.lock

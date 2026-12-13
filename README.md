@@ -108,4 +108,4 @@ alembic downgrade -1
 
 ## Docker 部署
 
-API 服务通过根目录的 `docker-compose.yml` 统一部署，无需单独构建。环境变量由根目录 `.env` 文件提供。
+API 由工作区根目录的 `compose.production.yml` 统一部署。镜像从 `uv.lock` 安装依赖，无需复制本地 `.env` 或 `config.yaml`。本地需要全局配置模板时可复制 `config.example.yaml`，密钥不要提交。

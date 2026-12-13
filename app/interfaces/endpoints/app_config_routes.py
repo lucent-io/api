@@ -17,14 +17,14 @@ router = APIRouter(prefix="/app-config", tags=["设置模块"])
     path="/llm",
     response_model=Response[LLMConfig],
     summary="获取LLM配置信息",
-    description="包含LLM提供商的base_url、api_key、temperature、model_name、max_tokens"
+    description="返回模型配置，不返回已保存的密钥"
 )
 async def get_llm_config(
         app_config_service: AppConfigService = Depends(get_app_config_service)
 ) -> Response[LLMConfig]:
     """获取LLM配置信息"""
     llm_config = await app_config_service.get_llm_config()
-    return Response.success(data=llm_config.model_dump())
+    return Response.success(data=llm_config.model_copy(update={"api_key": ""}))
 
 
 @router.post(
@@ -41,7 +41,7 @@ async def update_llm_config(
     updated_llm_config = await app_config_service.update_llm_config(new_llm_config)
     return Response.success(
         msg="更新LLM信息配置成功",
-        data=updated_llm_config.model_dump()
+        data=updated_llm_config.model_copy(update={"api_key": ""}),
     )
 
 
@@ -83,7 +83,7 @@ async def get_agent_config(
     summary="更新Agent通用配置信息",
     description="更新Agent通用配置信息"
 )
-async def update_llm_config(
+async def update_agent_config(
         new_agent_config: AgentConfig,
         app_config_service: AppConfigService = Depends(get_app_config_service)
 ) -> Response[AgentConfig]:

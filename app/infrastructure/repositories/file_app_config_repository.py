@@ -71,7 +71,7 @@ class FileAppConfigRepository(AppConfigRepository):
             with open(self._config_path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f)
                 app_config = AppConfig.model_validate(data) if data else None
-                if app_config:
+                if app_config and not get_settings().is_production:
                     self._apply_env_overrides(app_config)
                 return app_config
         except Exception as e:

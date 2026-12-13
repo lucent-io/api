@@ -3,8 +3,6 @@
 """
 会话模块接口测试
 """
-import time
-
 import pytest
 import websockets
 
@@ -38,28 +36,19 @@ class TestSessions:
 
         session_id = response.json()["data"]["session_id"]
 
-        # 发起一次 SSE 聊天，触发 Agent 为该会话初始化沙箱
         try:
             with live_client.stream(
                 "POST",
                 f"{live_api_url}/sessions/{session_id}/chat",
                 json={"message": "你好"},
-                timeout=5,
+                timeout=15,
             ) as stream:
-                _ = stream.status_code
-        except Exception:
-            pass
-
-        # 给 Agent 一点时间初始化沙箱
-        time.sleep(2)
-
-        yield session_id
-
-        # 清理
-        try:
+                assert stream.status_code == 200
+                assert next(line for line in stream.iter_lines() if line.startswith("data:"))
+            yield session_id
+        finally:
+            live_client.post(f"{live_api_url}/sessions/{session_id}/stop")
             live_client.post(f"{live_api_url}/sessions/{session_id}/delete")
-        except Exception:
-            pass
 
     def test_create_session(self, live_client, live_api_url: str):
         """测试 POST /api/sessions 创建会话"""

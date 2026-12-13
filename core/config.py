@@ -1,6 +1,7 @@
 from functools import lru_cache
-from typing import Optional
+from typing import Literal, Optional
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +17,8 @@ class Settings(BaseSettings):
     auth_secret_key: str = "change-me-in-production"
     auth_algorithm: str = "HS256"
     auth_access_token_expire_minutes: int = 60 * 24 * 7
+    allow_public_signup: bool | None = None
+    allow_mcp_stdio: bool | None = None
 
     # 数据库相关配置
     sqlalchemy_database_uri: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/faber"
@@ -40,6 +43,8 @@ class Settings(BaseSettings):
     cos_scheme: str = "https"
     cos_bucket: str = ""
     cos_domain: str = ""
+    file_storage_backend: Literal["cos", "local"] = "cos"
+    local_storage_dir: str = "data/files"
 
     # Sandbox配置
     sandbox_address: Optional[str] = None
@@ -64,7 +69,30 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
+
+    @property
+    def is_production(self) -> bool:
+        return self.env.lower() == "production"
+
+    @property
+    def public_signup_allowed(self) -> bool:
+        if self.allow_public_signup is not None:
+            return self.allow_public_signup
+        return not self.is_production
+
+    @property
+    def mcp_stdio_allowed(self) -> bool:
+        if self.allow_mcp_stdio is not None:
+            return self.allow_mcp_stdio
+        return not self.is_production
+
+    @model_validator(mode="after")
+    def require_production_secret(self):
+        if self.is_production and len(self.auth_secret_key.encode()) < 32:
+            raise ValueError("AUTH_SECRET_KEY must be at least 32 bytes in production")
+        return self
 
 
 @lru_cache()

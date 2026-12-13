@@ -52,7 +52,7 @@ class DockerSandbox(Sandbox):
         return self._cdp_url
 
     @classmethod
-    @alru_cache(maxsize=128, typed=True)
+    @alru_cache(maxsize=128, typed=True, ttl=5)
     async def _resolve_hostname_to_ip(cls, hostname: str) -> Optional[str]:
         """将docker容器主机/地址转换成ipv4格式数据"""
         try:
@@ -69,7 +69,7 @@ class DockerSandbox(Sandbox):
                 pass
 
             # 2.使用socket获取地址信息
-            addr_info = socket.getaddrinfo(host, None, family=socket.AF_INET)
+            addr_info = await asyncio.get_running_loop().getaddrinfo(host, None, family=socket.AF_INET)
 
             # 3.判断地址信息是否存在，如果存在则返回第一个ipv4地址
             if addr_info and len(addr_info) > 0:
@@ -154,6 +154,8 @@ class DockerSandbox(Sandbox):
         if settings.sandbox_address:
             # 3.将沙箱主机/地址解析成ip
             ip = await cls._resolve_hostname_to_ip(settings.sandbox_address)
+            if not ip:
+                raise RuntimeError("无法解析固定沙箱地址")
             return DockerSandbox(ip=ip)
 
         # 4.使用子线程创建一个容器后返回
@@ -183,7 +185,7 @@ class DockerSandbox(Sandbox):
         if settings.sandbox_address:
             try:
                 ip = await cls._resolve_hostname_to_ip(settings.sandbox_address)
-                return DockerSandbox(ip=ip, container_name=id)
+                return DockerSandbox(ip=ip) if ip else None
             except Exception as e:
                 logger.error(f"解析沙箱地址失败: {str(e)}")
                 return None

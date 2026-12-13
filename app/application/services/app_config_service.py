@@ -3,13 +3,14 @@ import uuid
 from typing import Callable, List, Optional
 
 from app.application.errors.exceptions import BadRequestError, NotFoundError
-from app.domain.models.app_config import AppConfig, LLMConfig, AgentConfig, MCPConfig, A2AConfig, A2AServerConfig
+from app.domain.models.app_config import AppConfig, LLMConfig, AgentConfig, MCPConfig, MCPTransport, A2AConfig, A2AServerConfig
 from app.domain.repositories.app_config_repository import AppConfigRepository
 from app.domain.repositories.uow import IUnitOfWork
 from app.infrastructure.external.llm.openai_llm import OpenAILLM
 from app.domain.services.tools.a2a import A2AClientManager
 from app.domain.services.tools.mcp import MCPClientManager
 from app.interfaces.schemas.app_config import ListMCPServerItem, ListA2AServerItem
+from core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +93,7 @@ class AppConfigService:
 
     def _normalize_llm_config(self, llm_config: LLMConfig, current_llm_config: LLMConfig) -> LLMConfig:
         """补齐不从前端回传的敏感配置。"""
-        if not llm_config.api_key.strip():
+        if not llm_config.api_key.strip() and llm_config.base_url == current_llm_config.base_url:
             llm_config.api_key = current_llm_config.api_key
         return llm_config
 
@@ -158,6 +159,8 @@ class AppConfigService:
             raise NotFoundError(f"该MCP服务[{server_name}]不存在，请核实后重试")
 
         server_config = app_config.mcp_config.mcpServers[server_name]
+        if server_config.transport == MCPTransport.STDIO and not get_settings().mcp_stdio_allowed:
+            raise BadRequestError("此实例不支持 stdio MCP，请使用 HTTP 或 SSE")
         original_available = server_config.available
         server_config.available = True
         test_config = MCPConfig(mcpServers={server_name: server_config})
@@ -179,6 +182,10 @@ class AppConfigService:
 
     async def update_and_create_mcp_servers(self, mcp_config: MCPConfig) -> MCPConfig:
         """根据传递的数据新增或更新MCP配置"""
+        if not get_settings().mcp_stdio_allowed and any(
+                server.transport == MCPTransport.STDIO for server in mcp_config.mcpServers.values()
+        ):
+            raise BadRequestError("此实例不支持 stdio MCP，请使用 HTTP 或 SSE")
         # 1.获取应用配置
         app_config = await self._load_app_config()
 

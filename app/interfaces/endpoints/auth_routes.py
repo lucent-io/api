@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends
 
+from app.application.errors.exceptions import ForbiddenError
 from app.application.services.auth_service import AuthService
 from app.domain.models.user import User
 from app.interfaces.auth import get_current_user
@@ -12,6 +13,7 @@ from app.interfaces.schemas.auth import (
     UserInfo,
 )
 from app.interfaces.service_dependencies import get_auth_service
+from core.config import get_settings
 
 router = APIRouter(prefix="/auth", tags=["认证模块"])
 
@@ -33,6 +35,8 @@ async def register(
         request: RegisterRequest,
         auth_service: AuthService = Depends(get_auth_service),
 ) -> Response[AuthResponse]:
+    if not get_settings().public_signup_allowed:
+        raise ForbiddenError("此实例不开放注册，请联系管理员创建账号")
     user, token = await auth_service.register(request.email, request.password, request.username)
     return Response.success(
         msg="注册成功",

@@ -1,0 +1,11 @@
+llm_config:
+  base_url: https://api.deepseek.com
+  api_key: ''
+  model_name: deepseek-reasoner
+agent_config: {}
+embedding_config:
+  enabled: false
+mcp_config:
+  mcpServers: {}
+a2a_config:
+  a2a_servers: []

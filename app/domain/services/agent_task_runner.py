@@ -5,6 +5,7 @@ import uuid
 from typing import Any, List, AsyncGenerator, Callable, BinaryIO
 from fastapi import UploadFile
 from pydantic import TypeAdapter
+from starlette.datastructures import Headers
 
 from app.domain.external.browser import Browser
 from app.domain.external.file_storage import FileStorage
@@ -27,7 +28,6 @@ from app.domain.repositories.uow import IUnitOfWork
 from app.domain.services.flows.planner_react import PlannerReActFlow
 from app.domain.services.tools.a2a import A2ATool
 from app.domain.services.tools.mcp import MCPTool
-from core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -115,11 +115,16 @@ class AgentTaskRunner(TaskRunner):
             filepath = f"/home/ubuntu/upload/{file.filename}"
 
             # 3.调用沙箱将文件上传至沙箱
-            tool_result = await self._sandbox.upload_file(
-                file_data=file_data,
-                filepath=filepath,
-                filename=file.filename
-            )
+            try:
+                tool_result = await self._sandbox.upload_file(
+                    file_data=file_data,
+                    filepath=filepath,
+                    filename=file.filename,
+                )
+            finally:
+                close = getattr(file_data, "close", None)
+                if close:
+                    close()
 
             # 4.判断是否上传成功
             if tool_result.success:
@@ -195,7 +200,10 @@ class AgentTaskRunner(TaskRunner):
             )
 
             # 5.上传文件到文件存储桶
-            file = await self._file_storage.upload_file(upload_file)
+            try:
+                file = await self._file_storage.upload_file(upload_file)
+            finally:
+                await upload_file.close()
             file.filepath = filepath
             async with self._uow:
                 session = await self._uow.session.get_by_id(self._session_id)
@@ -230,25 +238,22 @@ class AgentTaskRunner(TaskRunner):
             logger.exception(f"AgentTaskRunner同步消息附件到存储桶失败: {str(e)}")
 
     async def _get_browser_screenshot(self) -> str:
-        """获取浏览器截图并返回截图文件对应的在线URL"""
-        # 1.调用浏览器完成截图
+        """Store the screenshot as a private file and return its ID."""
+        async with self._uow:
+            session = await self._uow.session.get_by_id(self._session_id)
+        if not session:
+            raise ValueError("截图所属的会话不存在")
         screenshot = await self._browser.screenshot()
-
-        # 2.将浏览器截图上传到文件存储中
         file = await self._file_storage.upload_file(UploadFile(
             file=io.BytesIO(screenshot),
             filename=f"{str(uuid.uuid4())}.png",
-            # bugfix:添加size尺寸
-            size=self._get_stream_size(io.BytesIO(screenshot)),
+            size=len(screenshot),
+            headers=Headers({"content-type": "image/png"}),
         ))
-
-        # 3.优先由具体存储实现生成可访问URL
-        if hasattr(self._file_storage, "get_public_url"):
-            return self._file_storage.get_public_url(file)
-
-        # 4.兼容旧存储实现
-        settings = get_settings()
-        return f"https://{settings.oss_bucket}.{settings.oss_endpoint}/{file.key}"
+        file.user_id = session.user_id
+        async with self._uow:
+            await self._uow.file.save(file)
+        return file.id
 
     async def _handle_tool_event(self, event: ToolEvent) -> None:
         """额外处理工具消息，使其前端交互更友好"""
@@ -258,7 +263,7 @@ class AgentTaskRunner(TaskRunner):
                 # 2.工具为浏览器则补全工具浏览器工具内容
                 if event.tool_name == "browser":
                     event.tool_content = BrowserToolContent(
-                        screenshot=await self._get_browser_screenshot(),
+                        screenshot_file_id=await self._get_browser_screenshot(),
                     )
                 elif event.tool_name == "search":
                     # 3.工具为搜索则添加搜索工具内容

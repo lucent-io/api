@@ -76,7 +76,7 @@ class OpenAILLM(LLM):
                 )
 
             # 3.处理响应数据并返回
-            logger.info(f"OpenAI客户端返回内容: {response.model_dump()}")
+            logger.debug("模型 %s 已返回响应 %s", self._model_name, response.id)
             return response.choices[0].message.model_dump()
         except Exception as e:
             # 记录完整堆栈，方便定位 LLM 调用失败原因（网络、鉴权、模型名等）

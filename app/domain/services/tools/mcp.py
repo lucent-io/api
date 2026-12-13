@@ -4,13 +4,15 @@ import os
 from contextlib import AsyncExitStack
 from typing import Optional, Dict, List, Any
 
+import httpx2
 from mcp import ClientSession, Tool, StdioServerParameters, stdio_client
 from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 from app.application.errors.exceptions import NotFoundError
 from app.domain.models.app_config import MCPConfig, MCPServerConfig, MCPTransport
 from app.domain.models.tool_result import ToolResult
+from core.config import get_settings
 from .base import BaseTool
 
 """
@@ -83,10 +85,9 @@ class MCPClientManager:
                 continue
             try:
                 # 2.根据服务名字+服务配置连接到MCP服务器
-                await asyncio.wait_for(
-                    self._connect_mcp_server(server_name, server_config),
-                    timeout=10,
-                )
+                # AnyIO MCP transports must be entered and closed in the same task.
+                async with asyncio.timeout(10):
+                    await self._connect_mcp_server(server_name, server_config)
             except Exception as e:
                 # 3.记录错误日志并跳过错误的MCP服务器
                 logger.error(f"连接MCP服务器[{server_name}]出错: {str(e)}")
@@ -114,6 +115,8 @@ class MCPClientManager:
 
     async def _connect_stdio_server(self, server_name: str, server_config: MCPServerConfig) -> None:
         """根据服务名字+配置连接stdio服务"""
+        if not get_settings().mcp_stdio_allowed:
+            raise ValueError("此实例不支持 stdio MCP")
         # 1.从配置中提取相关命令信息
         command = server_config.command
         args = server_config.args
@@ -127,7 +130,7 @@ class MCPClientManager:
         server_parameters = StdioServerParameters(
             command=command,
             args=args,
-            env={**os.environ, **env},
+                    env={**os.environ, **(env or {})},
         )
 
         try:
@@ -198,15 +201,12 @@ class MCPClientManager:
 
         try:
             # 2.连接streamable-http服务
-            streamable_http_transport = await self._exit_stack.enter_async_context(
-                streamablehttp_client(url=url, headers=server_config.headers),
+            http_client = await self._exit_stack.enter_async_context(
+                httpx2.AsyncClient(headers=server_config.headers, timeout=httpx2.Timeout(30, read=300)),
             )
-
-            # 3.streamable-http模型需要解包获取输入与输出流
-            if len(streamable_http_transport) == 3:
-                read_stream, write_stream, _ = streamable_http_transport
-            else:
-                read_stream, write_stream = streamable_http_transport
+            read_stream, write_stream = await self._exit_stack.enter_async_context(
+                streamable_http_client(url, http_client=http_client),
+            )
 
             # 4.创建客户端会话
             session: ClientSession = await self._exit_stack.enter_async_context(

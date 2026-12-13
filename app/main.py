@@ -98,7 +98,8 @@ async def lifespan(app: FastAPI):
 
     logger.info("[5/5] 初始化COS...")
     try:
-        await asyncio.wait_for(get_cos().init(), timeout=5.0)
+        if settings.file_storage_backend == "cos":
+            await asyncio.wait_for(get_cos().init(), timeout=5.0)
         logger.info("[5/5] COS初始化完成")
     except asyncio.TimeoutError:
         logger.error("[5/5] COS初始化超时(5s)，请检查网络连接")
@@ -151,13 +152,14 @@ app = FastAPI(
     lifespan=lifespan,
     openapi_tags=openapi_tags,
     version="1.0.0",
+    openapi_url=None if settings.is_production else "/openapi.json",
 )
 
 # 5.配置CORS中间件，解决跨域问题
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[] if settings.is_production else ["*"],
+    allow_credentials=not settings.is_production,
     allow_methods=["*"],
     allow_headers=["*"],
 )

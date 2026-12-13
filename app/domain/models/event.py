@@ -68,7 +68,8 @@ class MessageEvent(BaseEvent):
 
 class BrowserToolContent(BaseModel):
     """浏览器工具扩展内容"""
-    screenshot: str  # 浏览器快照截图
+    screenshot: str = ""  # 兼容历史截图 URL
+    screenshot_file_id: Optional[str] = None
 
 
 class SearchToolContent(BaseModel):
