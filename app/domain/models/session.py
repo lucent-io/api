@@ -17,6 +17,8 @@ class SessionStatus(str, Enum):
     RUNNING = "running"  # 运行中
     WAITING = "waiting"  # 等待人类响应
     COMPLETED = "completed"  # 已完成
+    FAILED = "failed"
+    STOPPED = "stopped"
 
 
 class Session(BaseModel):

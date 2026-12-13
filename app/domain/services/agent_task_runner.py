@@ -2,23 +2,21 @@ import asyncio
 import io
 import logging
 import uuid
-from typing import Any, List, AsyncGenerator, Callable, BinaryIO
+from contextlib import aclosing
+from typing import Any, List, Callable, BinaryIO
 from fastapi import UploadFile
-from pydantic import TypeAdapter
 from starlette.datastructures import Headers
 
 from app.domain.external.browser import Browser
 from app.domain.external.file_storage import FileStorage
 from app.domain.external.json_parser import JSONParser
 from app.domain.external.llm import LLM
-from app.domain.external.memory_batch_writer import MemoryBatchWriter
 from app.domain.external.sandbox import Sandbox
 from app.domain.external.search import SearchEngine
-from app.domain.external.task import TaskRunner, Task
 from app.domain.models.app_config import AgentConfig, MCPConfig, A2AConfig
-from app.domain.models.event import ErrorEvent, Event, MessageEvent, BaseEvent, ToolEvent, ToolEventStatus, \
+from app.domain.models.event import ErrorEvent, MessageEvent, BaseEvent, ToolEvent, ToolEventStatus, \
     BrowserToolContent, SearchToolContent, ShellToolContent, FileToolContent, MCPToolContent, A2AToolContent, \
-    TitleEvent, WaitEvent, DoneEvent
+    TitleEvent, WaitEvent, DoneEvent, TerminalEvent
 from app.domain.models.file import File
 from app.domain.models.message import Message
 from app.domain.models.search import SearchResults
@@ -32,7 +30,7 @@ from app.domain.services.tools.mcp import MCPTool
 logger = logging.getLogger(__name__)
 
 
-class AgentTaskRunner(TaskRunner):
+class AgentTaskRunner:
     """基于Agent智能体的任务运行器"""
 
     def __init__(
@@ -48,7 +46,6 @@ class AgentTaskRunner(TaskRunner):
             browser: Browser,  # 浏览器
             search_engine: SearchEngine,  # 搜索引擎
             sandbox: Sandbox,  # 沙箱
-            memory_batch_writer: MemoryBatchWriter | None = None,  # 记忆批量写入器
             memory_compactor: Any | None = None,  # 记忆压缩器（token 预算）
             episodic_memory_service: Any | None = None,  # 情景记忆服务
     ) -> None:
@@ -75,35 +72,18 @@ class AgentTaskRunner(TaskRunner):
             search_engine=search_engine,
             mcp_tool=self._mcp_tool,
             a2a_tool=self._a2a_tool,
-            memory_batch_writer=memory_batch_writer,
             memory_compactor=memory_compactor,
             episodic_memory_service=episodic_memory_service,
         )
 
-    async def _put_and_add_event(self, task: Task, event: Event) -> None:
-        """往指定任务的消息队列中添加事件"""
-        # 1.往任务的输出消息队列中新增事件
-        event_id = await task.output_stream.put(event.model_dump_json())
-        event.id = event_id
-
-        # 2.将事件添加到对应的会话中
+    async def _record_progress(self, event: BaseEvent) -> None:
         async with self._uow:
             await self._uow.session.add_event(self._session_id, event)
-
-    @classmethod
-    async def _pop_event(cls, task: Task) -> Event:
-        """从任务的输入流中获取事件信息"""
-        # 1.从任务task中读取数据
-        event_id, event_str = await task.input_stream.pop()
-        if event_str is None:
-            logger.warning(f"AgentTaskRunner接收到空消息")
-            return
-
-        # 2.使用pydantic+type类型将字符串转换成事件
-        event = TypeAdapter(Event).validate_json(event_str)
-        event.id = event_id
-
-        return event
+            if isinstance(event, TitleEvent):
+                await self._uow.session.update_title(self._session_id, event.title)
+            elif isinstance(event, MessageEvent):
+                await self._uow.session.update_latest_message(self._session_id, event.message, event.created_at)
+                await self._uow.session.increment_unread_message_count(self._session_id)
 
     async def _sync_file_to_sandbox(self, file_id: str) -> File:
         """根据文件id将文件同步到沙箱中"""
@@ -138,7 +118,7 @@ class AgentTaskRunner(TaskRunner):
     async def _sync_message_attachments_to_sandbox(self, event: MessageEvent) -> None:
         """将消息事件中的附件同步到沙箱中"""
         # 1.定义附件列表
-        attachments: List[str] = []
+        attachments: List[File] = []
 
         try:
             # 2.判断消息中是否存在附件
@@ -326,39 +306,21 @@ class AgentTaskRunner(TaskRunner):
         except Exception as e:
             logger.exception(f"AgentTaskRunner生成工具内容失败: {str(e)}")
 
-    async def _run_flow(self, message: Message) -> AsyncGenerator[BaseEvent, None]:
-        """根据消息对象运行PlannerReActFlow"""
-        # 1.判断传递的消息是否为空
-        if not message.message:
-            logger.warning(f"AgentTaskRunner接收了一条空消息")
-            yield ErrorEvent(error="空消息错误")
-            return
-
-        # 2.逐条获取流事件。任何环节长时间没有新事件时主动结束，避免页面无限等待。
-        flow_events = self._flow.invoke(message)
-        while True:
-            try:
-                event = await asyncio.wait_for(
-                    anext(flow_events),
-                    timeout=self._agent_config.event_timeout_seconds,
-                )
-            except StopAsyncIteration:
-                break
-            except asyncio.TimeoutError as exc:
-                timeout = self._agent_config.event_timeout_seconds
-                raise RuntimeError(
-                    f"任务连续 {timeout:g} 秒没有产生新进度，已自动停止，请检查模型或外部服务连接"
-                ) from exc
-
-            # 3.判断是否为工具事件，如果是则额外处理
-            if isinstance(event, ToolEvent):
-                await self._handle_tool_event(event)
-            elif isinstance(event, MessageEvent):
-                # 4.如果是消息事件则将AI消息事件中的附件同步到存储中
-                await self._sync_message_attachments_to_storage(event)
-
-            # 5.将事件直接返回
-            yield event
+    async def _run_flow(self, message: Message, resume: bool) -> TerminalEvent:
+        async with aclosing(self._flow.invoke(message, resume=resume)) as events:
+            while True:
+                # Keep tool calls and MCP's AnyIO scopes in the same asyncio task.
+                async with asyncio.timeout(self._agent_config.event_timeout_seconds):
+                    event = await anext(events, None)
+                    if event is None:
+                        return ErrorEvent(error="执行流程未返回结束事件，请重试。")
+                    if isinstance(event, (DoneEvent, ErrorEvent, WaitEvent)):
+                        return event
+                    if isinstance(event, ToolEvent):
+                        await self._handle_tool_event(event)
+                    elif isinstance(event, MessageEvent):
+                        await self._sync_message_attachments_to_storage(event)
+                    await self._record_progress(event)
 
     async def _cleanup_tools(self) -> None:
         """清理MCP和A2A工具资源，确保在同一任务上下文中释放
@@ -372,106 +334,39 @@ class AgentTaskRunner(TaskRunner):
         except Exception as e:
             logger.warning(f"清理MCP工具资源时出错: {e}")
         try:
-            if self._a2a_tool:
+            if self._a2a_tool.manager:
                 await self._a2a_tool.manager.cleanup()
         except Exception as e:
             logger.warning(f"清理A2A工具资源时出错: {e}")
 
-    async def invoke(self, task: Task) -> None:
-        """根据传递的任务处理agent消息队列并运行agent流"""
+    async def invoke(self, message_event: MessageEvent, previous_status: SessionStatus, task_deadline: float) -> TerminalEvent:
+        """Process one user message; the caller commits the terminal result."""
+        config = self._agent_config
+        deadline = asyncio.timeout_at(task_deadline)
         try:
-            # 1.确保沙箱、mcp、a2a均初始化完成
-            logger.info(f"AgentTaskRunner任务处理开始")
-            await self._sandbox.ensure_sandbox()
-            await self._mcp_tool.initialize(self._mcp_config)
-            await self._a2a_tool.initialize(self._a2a_config)
-
-            # 2.循环读取任务中的输入消息队列
-            while not await task.input_stream.is_empty():
-                # 3.从输入流中获取数据
-                event = await self._pop_event(task)
-                message = ""
-
-                # 4.判断事件类型是否为消息事件，如果是则处理消息并将附件同步到沙箱中
-                if isinstance(event, MessageEvent):
-                    message = event.message or ""
-                    await self._sync_message_attachments_to_sandbox(event)
-                    logger.info(f"AgentTaskRunner接收到新消息: {message[:50]}...")
-
-                # 5.将消息事件转换称消息对象
-                message_obj = Message(
-                    message=message,
-                    attachments=[attachment.filepath for attachment in event.attachments]
+            async with deadline:
+                async with asyncio.timeout(config.event_timeout_seconds):
+                    await self._sandbox.ensure_sandbox()
+                    await self._mcp_tool.initialize(self._mcp_config)
+                    await self._a2a_tool.initialize(self._a2a_config)
+                    await self._sync_message_attachments_to_sandbox(message_event)
+                message = Message(
+                    message=message_event.message,
+                    attachments=[attachment.filepath for attachment in message_event.attachments],
                 )
-
-                # 6.传递消息对象并运行PlannerReActFlow
-                async for event in self._run_flow(message_obj):
-                    # 7.将得到的事件添加到消息队列中
-                    await self._put_and_add_event(task, event)
-
-                    # 8.如果事件类型为标题事件则更新会话标题
-                    if isinstance(event, TitleEvent):
-                        async with self._uow:
-                            await self._uow.session.update_title(self._session_id, event.title)
-                    elif isinstance(event, MessageEvent):
-                        # 9.如果事件为消息事件，则更新最新消息并新增未读消息数
-                        async with self._uow:
-                            await self._uow.session.update_latest_message(
-                                self._session_id,
-                                event.message,
-                                event.created_at,
-                            )
-                            await self._uow.session.increment_unread_message_count(self._session_id)
-                    elif isinstance(event, WaitEvent):
-                        # 10.如果事件为等待，则更新会话状态并终止程序
-                        async with self._uow:
-                            await self._uow.session.update_status(self._session_id, SessionStatus.WAITING)
-                        return
-
-                    # 11.判断如果输入消息队列为空则跳出循环
-                    if not await task.input_stream.is_empty():
-                        break
-
-            # 12.更新会话状态为已完成
-            async with self._uow:
-                await self._uow.session.update_status(self._session_id, SessionStatus.COMPLETED)
-        except asyncio.CancelledError:
-            # 13.异步任务被取消，推送结束事件并跟新状态
-            logger.info(f"AgentTaskRunner任务运行取消")
-            await self._put_and_add_event(task, DoneEvent())
-            async with self._uow:
-                await self._uow.session.update_status(self._session_id, SessionStatus.COMPLETED)
-            raise
-        except Exception as e:
-            # 14.记录日志并往任务队列/消息队列中写入异常事件并更新会话状态
-            error_msg = f"{type(e).__name__}: {str(e)}"
-            print(f"[DEBUG] AgentTaskRunner caught exception: {error_msg}", flush=True)
-            root_logger = logging.getLogger()
-            print(f"[DEBUG] root handlers={root_logger.handlers}, level={root_logger.level}", flush=True)
-            root_logger.error(f"[ROOT] AgentTaskRunner运行出错: {error_msg}")
-            logger.error(f"AgentTaskRunner运行出错: {error_msg}")
-            logger.exception(f"AgentTaskRunner运行出错详情:")
-            await self._put_and_add_event(task, ErrorEvent(error=f"AgentTaskRunner出错: {error_msg}"))
-            async with self._uow:
-                await self._uow.session.update_status(self._session_id, SessionStatus.COMPLETED)
+                return await self._run_flow(message, resume=previous_status == SessionStatus.WAITING)
+        except TimeoutError:
+            if deadline.expired():
+                return ErrorEvent(error=f"任务执行超过 {config.task_timeout_seconds} 秒，已自动停止。")
+            return ErrorEvent(error=f"任务连续 {config.event_timeout_seconds:g} 秒没有新进度，已自动停止。")
         finally:
-            # 15.在同一个asyncio Task上下文中清理MCP/A2A工具资源
-            # 这是关键：streamablehttp_client内部使用anyio.create_task_group()，
-            # 要求在同一个Task中进入和退出cancel scope，
-            # 所以必须在invoke()的finally块（即初始化MCP的同一个Task）中清理
-            await self._cleanup_tools()
-
-    async def destroy(self) -> None:
-        """销毁任务运行器并释放资源"""
-        # 1.清除沙箱
-        logger.info(f"开始清除销毁AgentTaskRunner资源")
-        if self._sandbox:
-            logger.info("销毁AgentTaskRunner中的沙箱环境")
-            await self._sandbox.destroy()
-
-        # 2.清除mcp和a2a工具（幂等操作，如果invoke()中已清理则不会重复执行）
-        await self._cleanup_tools()
-
-    async def on_done(self, task: Task) -> None:
-        """任务结束时执行的回调函数"""
-        logger.info(f"AgentTaskRunner任务执行结束")
+            try:
+                async with asyncio.timeout(5):
+                    await self._cleanup_tools()
+            except Exception:
+                logger.warning("Could not release task tool connections", exc_info=True)
+            try:
+                async with asyncio.timeout(3):
+                    await self._browser.disconnect()
+            except Exception:
+                logger.warning("Could not disconnect from the task browser", exc_info=True)

@@ -11,6 +11,7 @@ class ExecutionStatus(str, Enum):
     RUNNING = "running"  # 执行中
     COMPLETED = "completed"  # 执行完成
     FAILED = "failed"  # 失败
+    SKIPPED = "skipped"
 
 
 class Step(BaseModel):
@@ -27,7 +28,7 @@ class Step(BaseModel):
     @property
     def done(self) -> bool:
         """只读属性，返回步骤是否结束"""
-        return self.status in [ExecutionStatus.COMPLETED, ExecutionStatus.FAILED]
+        return self.status in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED, ExecutionStatus.SKIPPED)
 
 
 class Plan(BaseModel):

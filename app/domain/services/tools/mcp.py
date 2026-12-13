@@ -331,10 +331,6 @@ class MCPClientManager:
         注意：必须在初始化MCP的同一个asyncio Task中调用此方法，
         否则anyio会因cancel scope上下文不匹配而抛出RuntimeError。
         """
-        # 幂等检查：如果未初始化则跳过清理
-        if not self._initialized:
-            return
-
         try:
             await self._exit_stack.aclose()
             logger.info(f"清除MCP客户端管理器成功")

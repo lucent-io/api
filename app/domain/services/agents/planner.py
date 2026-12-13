@@ -3,7 +3,7 @@ from typing import Optional, AsyncGenerator
 
 from app.domain.models.event import BaseEvent, MessageEvent, PlanEvent, PlanEventStatus
 from app.domain.models.message import Message
-from app.domain.models.plan import Plan, Step
+from app.domain.models.plan import ExecutionStatus, Plan, Step
 from app.domain.services.prompts.planner import (
     PLANNER_SYSTEM_PROMPT,
     CREATE_PLAN_PROMPT,
@@ -104,20 +104,23 @@ class PlannerAgent(BaseAgent):
                     completed_steps = plan.steps[:first_pending_index]
                     pending_steps = plan.steps[first_pending_index:]
                     new_steps_by_id = {new_step.id: new_step for new_step in new_steps}
-                    pending_step_ids = {pending_step.id for pending_step in pending_steps}
+                    known_step_ids = {existing.id for existing in plan.steps}
 
                     updated_pending_steps = [
                         Step.model_validate({
                             **pending_step.model_dump(),
-                            **new_steps_by_id[pending_step.id].model_dump(exclude_unset=True),
+                            **new_steps_by_id[pending_step.id].model_dump(
+                                include={"description", "success_criteria"}, exclude_unset=True,
+                            ),
                         })
                         if pending_step.id in new_steps_by_id
                         else pending_step
                         for pending_step in pending_steps
                     ]
                     appended_steps = [
-                        new_step for new_step in new_steps
-                        if new_step.id not in pending_step_ids
+                        new_step.model_copy(update={"status": ExecutionStatus.PENDING})
+                        for step_id, new_step in new_steps_by_id.items()
+                        if step_id not in known_step_ids
                     ]
 
                     # 10.更新plan规划

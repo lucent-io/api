@@ -6,6 +6,10 @@ from app.domain.models.tool_result import ToolResult
 class Browser(Protocol):
     """浏览器服务扩展，涵盖：访问页面、URL跳转、输入、移动鼠标、滚动、截图、执行js代码等"""
 
+    async def disconnect(self) -> None:
+        """Release the driver without closing the sandbox's tabs."""
+        ...
+
     async def view_page(self) -> ToolResult:
         """浏览获取当前浏览器的页面内容"""
         ...

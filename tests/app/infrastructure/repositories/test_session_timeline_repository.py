@@ -41,6 +41,13 @@ async def test_messages_and_execution_events_use_separate_tables() -> None:
         assert [event.id for event in restored.events] == [message.id, title.id]
         assert restored.events[0].type == "message"
         assert restored.events[1].type == "title"
+        assert [event.sequence for event in restored.events] == [1, 2]
+
+        async with get_uow() as uow:
+            assert await uow.session.get_timeline(session.id, "not-the-owner", 0) is None
+            status, newer = await uow.session.get_timeline(session.id, session.user_id, 1)
+            assert status == session.status
+            assert [event.id for event in newer] == [title.id]
 
         async with get_uow() as uow:
             await uow.session.delete_by_id(session.id)

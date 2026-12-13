@@ -13,3 +13,4 @@ wheels/
 .env.production
 config.yaml
 config.lock
+/data/

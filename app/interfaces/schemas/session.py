@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from app.domain.models.file import File
 from app.domain.models.session import SessionStatus
@@ -30,10 +30,8 @@ class ListSessionResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     """聊天请求结构"""
-    message: Optional[str] = None  # 人类消息
-    attachments: Optional[List[str]] = Field(default_factory=list)  # 附件列表(传递的是文件id列表)
-    event_id: Optional[str] = None  # 最新事件id
-    timestamp: Optional[int] = None  # 当前时间戳
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    attachments: List[str] = Field(default_factory=list)
 
 
 class GetSessionResponse(BaseModel):

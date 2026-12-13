@@ -3,6 +3,8 @@
 """
 会话模块接口测试
 """
+import json
+
 import pytest
 import websockets
 
@@ -37,14 +39,15 @@ class TestSessions:
         session_id = response.json()["data"]["session_id"]
 
         try:
-            with live_client.stream(
-                "POST",
+            response = live_client.post(
                 f"{live_api_url}/sessions/{session_id}/chat",
                 json={"message": "你好"},
-                timeout=15,
-            ) as stream:
+            )
+            assert response.status_code == 202
+            with live_client.stream("GET", f"{live_api_url}/sessions/{session_id}/events") as stream:
                 assert stream.status_code == 200
-                assert next(line for line in stream.iter_lines() if line.startswith("data:"))
+                first = next(line for line in stream.iter_lines() if line.startswith("data:"))
+                assert json.loads(first[5:])["role"] == "user"
             yield session_id
         finally:
             live_client.post(f"{live_api_url}/sessions/{session_id}/stop")
@@ -144,23 +147,19 @@ class TestSessions:
         assert response.json()["code"] == 200
 
     def test_chat_stream(self, chat_session_id, live_client, live_api_url: str):
-        """测试 POST /api/sessions/{id}/chat SSE 流式聊天端点可达"""
-        with live_client.stream(
-            "POST",
-            f"{live_api_url}/sessions/{chat_session_id}/chat",
-            json={"message": "你好"},
-            timeout=5,
-        ) as stream:
+        """Resume after the first committed event without delivering it twice."""
+        session_url = f"{live_api_url}/sessions/{chat_session_id}"
+        history = live_client.get(session_url).json()["data"]["events"]
+        first_sequence = history[0]["data"]["sequence"]
+        live_client.post(f"{session_url}/stop").raise_for_status()
+        with live_client.stream("GET", f"{session_url}/events", params={"after": first_sequence}) as stream:
             assert stream.status_code == 200
             assert "text/event-stream" in stream.headers.get("content-type", "")
-
-            # 尝试读取第一个事件后退出
-            events = []
-            for line in stream.iter_lines():
-                if line.startswith("data:"):
-                    events.append(line[5:].strip())
-                    break
-            assert len(events) >= 1
+            sequences = [int(line[3:]) for line in stream.iter_lines() if line.startswith("id:")]
+        detail = live_client.get(session_url).json()["data"]
+        assert detail["status"] in {"stopped", "failed", "completed", "waiting"}
+        assert sequences == [event["data"]["sequence"] for event in detail["events"] if event["data"]["sequence"] > first_sequence]
+        assert sum(event["event"] == "message" and event["data"].get("role") == "user" for event in detail["events"]) == 1
 
     def test_read_file_with_sandbox(self, chat_session_id, live_client, live_api_url: str):
         """测试有沙箱的会话读取文件"""

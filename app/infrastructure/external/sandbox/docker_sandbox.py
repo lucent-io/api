@@ -161,6 +161,9 @@ class DockerSandbox(Sandbox):
         # 4.使用子线程创建一个容器后返回
         return await asyncio.to_thread(cls._create_task)
 
+    async def disconnect(self) -> None:
+        await self.client.aclose()
+
     async def destroy(self) -> bool:
         """销毁当前的DockerSandbox实例"""
         try:

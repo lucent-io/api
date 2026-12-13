@@ -10,15 +10,15 @@ from alembic.config import Config
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.application.services.session_tasks import finish_session, session_tasks
+from app.domain.models.event import ErrorEvent
 from app.infrastructure.logging import setup_logging
 from app.infrastructure.storage.cos import get_cos
 from app.infrastructure.storage.oss import get_oss
-from app.infrastructure.storage.postgres import get_postgres
+from app.infrastructure.storage.postgres import get_postgres, get_uow
 from app.infrastructure.storage.redis import get_redis
-from app.infrastructure.external.task.redis_stream_task import RedisStreamTask
 from app.interfaces.endpoints.routes import router
 from app.interfaces.errors.exception_handlers import register_exception_handlers
-from app.interfaces.service_dependencies import get_memory_batch_writer
 from core.config import get_settings
 
 
@@ -88,6 +88,11 @@ async def lifespan(app: FastAPI):
         logger.error("[3/4] Postgres初始化超时(10s)，请检查Postgres服务是否启动")
         raise
 
+    # A single worker process owns all runs. A restart cannot resume their in-memory execution.
+    async with get_uow() as uow:
+        for session_id in await uow.session.get_running_ids():
+            await finish_session(uow, session_id, ErrorEvent(error="服务已重启，之前的任务已中断。"))
+
     logger.info("[4/5] 初始化OSS...")
     try:
         # await asyncio.wait_for(get_oss().init(), timeout=5.0)
@@ -105,15 +110,6 @@ async def lifespan(app: FastAPI):
         logger.error("[5/5] COS初始化超时(5s)，请检查网络连接")
         raise
 
-    # 6.启动MemoryBatchWriter后台任务
-    logger.info("[6/6] 启动MemoryBatchWriter...")
-    try:
-        await get_memory_batch_writer().start()
-        logger.info("[6/6] MemoryBatchWriter启动完成")
-    except Exception as e:
-        logger.error(f"[6/6] MemoryBatchWriter启动失败: {e}")
-        raise
-
     try:
         # 7.lifespan分界点
         yield
@@ -121,20 +117,12 @@ async def lifespan(app: FastAPI):
         try:
             # 8.等待agent服务关闭
             logger.info("Faber正在关闭")
-            await asyncio.wait_for(RedisStreamTask.destroy(), timeout=30.0)
+            await asyncio.wait_for(session_tasks.shutdown(), timeout=15.0)
             logger.info("Agent服务成功关闭")
         except asyncio.TimeoutError:
             logger.warning("Agent服务关闭超时, 强制关闭, 部分任务将被释放")
         except Exception as e:
             logger.error(f"Agent服务关闭期间出现错误: {str(e)}")
-
-        # 9.关闭MemoryBatchWriter(先flush剩余队列)
-        try:
-            logger.info("正在关闭MemoryBatchWriter...")
-            await get_memory_batch_writer().shutdown()
-            logger.info("MemoryBatchWriter关闭成功")
-        except Exception as e:
-            logger.error(f"MemoryBatchWriter关闭失败: {e}")
 
         # 6.关闭其他应用
         await get_redis().shutdown()

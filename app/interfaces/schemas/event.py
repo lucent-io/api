@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Dict, Any, Self, Type, Literal, List, Union, get_args
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, SerializeAsAny
 
 from app.domain.models.event import Event, PlanEvent, ToolEventStatus, ToolEvent, StepEvent
 from app.domain.models.file import File
@@ -12,6 +12,7 @@ from app.domain.models.plan import ExecutionStatus
 class BaseEventData(BaseModel):
     """基础事件数据"""
     event_id: Optional[str] = None  # 事件id
+    sequence: int = 0
     created_at: datetime = Field(default_factory=datetime.now)  # 事件时间
 
     # pydantic v2写法，序列化时将datetime转换为时间戳
@@ -24,6 +25,7 @@ class BaseEventData(BaseModel):
         """类方法，用于将事件Domain模型转换成基础事件数据字典"""
         return {
             "event_id": event.id,
+            "sequence": event.sequence,
             "created_at": int(event.created_at.timestamp()),
         }
 
@@ -39,7 +41,7 @@ class BaseEventData(BaseModel):
 class BaseSSEEvent(BaseModel):
     """基础流式事件数据类型"""
     event: str  # 事件类型
-    data: BaseEventData  # 数据
+    data: SerializeAsAny[BaseEventData]  # 数据
 
     @classmethod
     def from_event(cls, event: Event) -> Self:
@@ -192,6 +194,10 @@ class DoneSSEEvent(BaseSSEEvent):
     event: Literal["done"] = "done"
 
 
+class StoppedSSEEvent(BaseSSEEvent):
+    event: Literal["stopped"] = "stopped"
+
+
 class WaitSSEEvent(BaseSSEEvent):
     """等待人类输入流式事件"""
     event: Literal["wait"] = "wait"
@@ -217,6 +223,7 @@ AgentSSEEvent = Union[
     PlanSSEEvent,
     ToolSSEEvent,
     DoneSSEEvent,
+    StoppedSSEEvent,
     ErrorSSEEvent,
     WaitSSEEvent,
 ]

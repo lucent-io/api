@@ -102,6 +102,10 @@ class Sandbox(Protocol):
         """确保当前沙箱存在，如果不存在会创建"""
         ...
 
+    async def disconnect(self) -> None:
+        """Close the local HTTP client without destroying the sandbox."""
+        ...
+
     async def destroy(self) -> bool:
         """销毁当前沙箱实例"""
         ...

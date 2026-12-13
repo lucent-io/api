@@ -1,10 +1,9 @@
 import asyncio
 import logging
-from datetime import datetime
 from typing import Optional, Dict, AsyncGenerator
 
 import websockets
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sse_starlette import EventSourceResponse, ServerSentEvent
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from websockets import ConnectionClosed
@@ -157,35 +156,40 @@ async def delete_session(
 
 @router.post(
     path="/{session_id}/chat",
-    summary="向指定任务会话发起聊天请求",
-    description="向指定任务会话发起聊天请求"
+    status_code=202,
+    response_model=Response[Optional[Dict]],
+    summary="提交消息并启动任务",
 )
 async def chat(
         session_id: str,
         request: ChatRequest,
         current_user: User = Depends(get_current_user),
         agent_service: AgentService = Depends(get_agent_service),
+) -> Response[Optional[Dict]]:
+    await agent_service.submit(session_id, current_user.id, request.message, request.attachments)
+    return Response.success(msg="任务已提交")
+
+
+@router.get(
+    path="/{session_id}/events",
+    summary="从会话事件序号续读进度",
+)
+async def stream_session_events(
+        session_id: str,
+        after: int = Query(default=0, ge=0),
+        current_user: User = Depends(get_current_user),
+        session_service: SessionService = Depends(get_session_service),
 ) -> EventSourceResponse:
-    """根据传递的会话id+chat请求数据向指定会话发起聊天请求"""
+    await session_service.require_session(session_id, current_user.id)
 
     async def event_generator() -> AsyncGenerator[ServerSentEvent, None]:
-        """定义事件生成器，用于配合EventSourceResponse生成流式响应数据"""
-        # 1.调用Agent服务发起聊天
-        async for event in agent_service.chat(
-                session_id=session_id,
-                user_id=current_user.id,
-                message=request.message,
-                attachments=request.attachments,
-                latest_event_id=request.event_id,
-                timestamp=datetime.fromtimestamp(request.timestamp) if request.timestamp else None,
-        ):
-            # 2.将Agent事件转换为sse数据(因为普通的event没法通过流式事件传输)
+        async for event in session_service.stream_events(session_id, current_user.id, after):
             sse_event = EventMapper.event_to_sse_event(event)
-            if sse_event:
-                yield ServerSentEvent(
-                    event=sse_event.event,
-                    data=sse_event.data.model_dump_json(),
-                )
+            yield ServerSentEvent(
+                event=sse_event.event,
+                id=str(event.sequence),
+                data=sse_event.data.model_dump_json(),
+            )
 
     return EventSourceResponse(event_generator())
 
@@ -225,10 +229,10 @@ async def get_session(
 async def stop_session(
         session_id: str,
         current_user: User = Depends(get_current_user),
-        agent_service: AgentService = Depends(get_agent_service),
+        session_service: SessionService = Depends(get_session_service),
 ) -> Response[Optional[Dict]]:
     """根据传递的指定会话id停止对应任务会话"""
-    await agent_service.stop_session(session_id, current_user.id)
+    await session_service.stop_session(session_id, current_user.id)
     return Response.success(msg="停止任务会话成功")
 
 

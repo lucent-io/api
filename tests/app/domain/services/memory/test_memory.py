@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """记忆系统核心逻辑测试
 
-验证五个记忆改进:
-- E: 批量持久化
+验证记忆系统的核心行为:
 - A: Token 预算管理
 - D: 记忆分层
 - B: LLM 摘要替代粗暴删除
@@ -21,11 +20,14 @@ from app.domain.models.memory import Memory
 from app.domain.services.memory.memory_budget import MemoryBudgetManager
 from app.domain.services.memory.token_counter import TokenCounter
 from app.domain.services.memory.vector_memory import VectorMemory
-from app.infrastructure.memory.db_memory_batch_writer import DBMemoryBatchWriter
 
 
 class TestTokenCounter:
     """A: Token 计数器测试"""
+
+    def test_estimates_mixed_text_without_vocab_setup(self):
+        assert TokenCounter.count_text("abc中文", "deepseek-chat") == 3
+        assert TokenCounter.count_text("<|endoftext|>", "faber-smoke") == 5
 
     def test_count_empty_message(self):
         """空消息应只有 role 开销"""
@@ -172,49 +174,6 @@ class TestMemoryCompact:
 
         m.compact()
         assert "AI" in m.system_messages[0]["content"]
-
-
-class TestMemoryBatchWriter:
-    """E: 批量写入器测试"""
-
-    @pytest.mark.asyncio
-    async def test_batch_dedup(self):
-        """相同 (session_id, agent_name) 应自动去重"""
-        calls = []
-
-        class FakeSessionRepo:
-            async def save_memory(self, sid, agent, mem):
-                calls.append((sid, agent, mem))
-
-        class FakeUoW:
-            def __init__(self):
-                self.session = FakeSessionRepo()
-            async def __aenter__(self):
-                return self
-            async def __aexit__(self, *args):
-                pass
-
-        writer = DBMemoryBatchWriter(
-            uow_factory=lambda: FakeUoW(),
-            batch_size=2,
-            flush_interval=60.0,
-        )
-
-        await writer.start()
-        mem = Memory()
-        mem.working_messages.append({"role": "user", "content": "hi"})
-
-        await writer.enqueue("s1", "react", mem)
-        await writer.enqueue("s1", "react", mem)  # 重复
-        await writer.enqueue("s2", "planner", mem)
-
-        await writer.flush()
-        await writer.shutdown()
-
-        assert len(calls) == 2  # s1/react 去重为 1 + s2/planner 1
-        assert calls[0][0] == "s1"
-        assert calls[0][1] == "react"
-        assert calls[1][0] == "s2"
 
 
 class TestVectorMemory:

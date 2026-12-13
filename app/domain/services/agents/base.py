@@ -6,7 +6,6 @@ from typing import Optional, List, AsyncGenerator, Dict, Any, Callable
 
 from app.domain.external.json_parser import JSONParser
 from app.domain.external.llm import LLM
-from app.domain.external.memory_batch_writer import MemoryBatchWriter
 from app.domain.models.app_config import AgentConfig
 from app.domain.models.event import ToolEvent, ToolEventStatus, ErrorEvent, MessageEvent, BaseEvent
 from app.domain.models.memory import Memory
@@ -37,7 +36,6 @@ class BaseAgent(ABC):
             llm: LLM,  # 语言模型协议
             json_parser: JSONParser,  # JSON输出解析器
             tools: List[BaseTool],  # 工具列表
-            memory_batch_writer: Optional[MemoryBatchWriter] = None,  # 记忆批量写入器
             memory_compactor: Optional[MemoryCompactor] = None,  # 记忆压缩器（token预算）
             episodic_memory_service: Optional[EpisodicMemoryService] = None,  # 情景记忆服务
     ) -> None:
@@ -50,7 +48,6 @@ class BaseAgent(ABC):
         self._memory: Optional[Memory] = None
         self._json_parser = json_parser
         self._tools = tools
-        self._memory_batch_writer = memory_batch_writer
         self._memory_compactor = memory_compactor
         self._episodic_service = episodic_memory_service
 
@@ -173,16 +170,9 @@ class BaseAgent(ABC):
         return ToolResult(success=False, message=err)
 
     async def _persist_memory(self) -> None:
-        """将当前记忆持久化到存储中
-
-        如果配置了 MemoryBatchWriter,则使用批量写入;
-        否则使用同步直接写入(兼容旧模式)。
-        """
-        if self._memory_batch_writer:
-            await self._memory_batch_writer.enqueue(self._session_id, self.name, self._memory)
-        else:
-            async with self._uow:
-                await self._uow.session.save_memory(self._session_id, self.name, self._memory)
+        """Commit before publishing progress so a follow-up can read the same memory."""
+        async with self._uow:
+            await self._uow.session.save_memory(self._session_id, self.name, self._memory)
 
     async def _add_to_memory(self, messages: List[Dict[str, Any]]) -> None:
         """将对应的信息添加到记忆中"""
@@ -202,7 +192,7 @@ class BaseAgent(ABC):
         # 3.将正常消息添加到记忆中（按角色自动分层）
         self._memory.add_messages(messages)
 
-        # 4.将记忆持久化到数据仓库中(批量或同步)
+        # 4.将记忆持久化到数据仓库中
         await self._persist_memory()
 
     async def compact_memory(self) -> None:

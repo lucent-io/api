@@ -20,7 +20,7 @@ class BaseFlow(ABC):
     """基础流抽象类"""
 
     @abstractmethod
-    async def invoke(self, message: Message) -> AsyncGenerator[BaseEvent, None]:
+    async def invoke(self, message: Message, *, resume: bool = False) -> AsyncGenerator[BaseEvent, None]:
         """流调用函数，返回可迭代的基础事件"""
         ...
 

@@ -47,6 +47,11 @@ class NotFoundError(AppException):
         super().__init__(status_code=404, code=404, msg=msg)
 
 
+class ConflictError(AppException):
+    def __init__(self, msg: str):
+        super().__init__(status_code=409, code=409, msg=msg)
+
+
 class ValidationError(AppException):
     """数据校验错误"""
 

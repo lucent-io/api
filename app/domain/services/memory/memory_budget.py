@@ -15,7 +15,7 @@ class MemoryCompactor:
     低价值消息。压缩只作用于 working 段（system 永不压缩，episodic 瞬态不管）。
 
     v2 重写要点（相对旧 MemoryBudgetManager）：
-    - token 用 tiktoken 精确计数（TokenCounter），而非启发式高估
+    - token 预算使用本地估算（TokenCounter），避免运行时请求外部分词文件
     - 预算基于 usable_context（context_window - 输出 - 预留），而非 max_tokens
     - 压缩不再就地修改消息 dict，而是构建新的 working 列表后 replace_working 回写
     - 压缩时调用 MemorySummarizer 生成摘要，替代粗暴的 "(removed)"
@@ -79,7 +79,7 @@ class MemoryCompactor:
 
     async def compact(self, memory: Memory, model_name: Optional[str] = None) -> bool:
         """检查 token 预算并在超阈值时压缩，返回是否执行了压缩"""
-        # 1.精确计数（tiktoken）
+        # 1.估算当前上下文用量
         self._current_tokens = TokenCounter.count_messages(memory.get_messages(), model_name)
         percentage = self.usage_percentage
 

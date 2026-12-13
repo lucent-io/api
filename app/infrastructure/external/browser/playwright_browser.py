@@ -232,6 +232,15 @@ class PlaywrightBrowser(BrowserProtocol):
                 logger.warning(f"初始化Playwright浏览器失败, 即将进行第{attempt + 1}次重试: {str(e)}")
                 await asyncio.sleep(retry_interval)
 
+    async def disconnect(self) -> None:
+        try:
+            if self.playwright:
+                await self.playwright.stop()
+        finally:
+            self.page = None
+            self.browser = None
+            self.playwright = None
+
     async def cleanup(self) -> None:
         """清除Playwright资源，包含浏览器+页面+Playwright"""
         try:

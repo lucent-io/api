@@ -60,7 +60,7 @@ class DBSessionRepository(SessionRepository):
         # 2.将数据循环遍历成Session
         return [record.to_domain() for record in records]
 
-    async def get_by_id(self, session_id: str) -> Optional[Session]:
+    async def get_by_id(self, session_id: str, *, include_events: bool = True) -> Optional[Session]:
         """根据id查询会话"""
         # 1.根据id查询会话是否存在
         stmt = select(SessionModel).where(SessionModel.id == session_id)
@@ -72,19 +72,34 @@ class DBSessionRepository(SessionRepository):
             return None
 
         session = record.to_domain()
-        session.events = await self._get_events(session_id)
+        if include_events:
+            session.events = await self._get_events(session_id, 0, record.next_sequence)
         return session
 
-    async def _get_events(self, session_id: str) -> List[Event]:
+    async def get_timeline(
+            self, session_id: str, user_id: str, after: int,
+    ) -> Optional[tuple[SessionStatus, List[Event]]]:
+        stmt = select(SessionModel.status, SessionModel.next_sequence).where(
+            SessionModel.id == session_id, SessionModel.user_id == user_id,
+        )
+        row = (await self.db_session.execute(stmt)).one_or_none()
+        if row is None:
+            return None
+        status, through = row
+        # The status and upper boundary come from one snapshot, even if a write commits mid-read.
+        events = await self._get_events(session_id, after, through) if after < through else []
+        return SessionStatus(status), events
+
+    async def _get_events(self, session_id: str, after: int, through: int) -> List[Event]:
         """Load messages and execution events, then rebuild the original timeline."""
         message_result = await self.db_session.execute(
             select(MessageModel)
-            .where(MessageModel.session_id == session_id)
+            .where(MessageModel.session_id == session_id, MessageModel.sequence > after, MessageModel.sequence <= through)
             .order_by(MessageModel.sequence)
         )
         event_result = await self.db_session.execute(
             select(SessionEventModel)
-            .where(SessionEventModel.session_id == session_id)
+            .where(SessionEventModel.session_id == session_id, SessionEventModel.sequence > after, SessionEventModel.sequence <= through)
             .order_by(SessionEventModel.sequence)
         )
 
@@ -113,7 +128,24 @@ class DBSessionRepository(SessionRepository):
             ))
 
         serialized_events.sort(key=lambda item: item[0])
-        return [event_adapter.validate_python(data) for _, data in serialized_events]
+        return [event_adapter.validate_python({**data, "sequence": sequence}) for sequence, data in serialized_events]
+
+    async def assign_task(self, session_id: str, task_id: str) -> None:
+        await self.db_session.execute(
+            update(SessionModel).where(SessionModel.id == session_id)
+            .values(task_id=task_id, status=SessionStatus.RUNNING.value)
+        )
+
+    async def assign_sandbox(self, session_id: str, sandbox_id: str) -> None:
+        await self.db_session.execute(
+            update(SessionModel).where(SessionModel.id == session_id).values(sandbox_id=sandbox_id)
+        )
+
+    async def get_running_ids(self) -> List[str]:
+        rows = await self.db_session.scalars(
+            select(SessionModel.id).where(SessionModel.status == SessionStatus.RUNNING.value)
+        )
+        return list(rows)
 
     async def delete_by_id(self, session_id: str) -> None:
         """根据传递的id删除会话"""

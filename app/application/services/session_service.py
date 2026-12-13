@@ -1,10 +1,14 @@
+import asyncio
 import logging
+from collections.abc import AsyncIterator
 from typing import List, Callable, Type
 
 from app.application.errors.exceptions import NotFoundError, ServerRequestsError
+from app.application.services.session_tasks import SessionTasks
 from app.domain.external.sandbox import Sandbox
+from app.domain.models.event import BaseEvent
 from app.domain.models.file import File
-from app.domain.models.session import Session
+from app.domain.models.session import Session, SessionStatus
 from app.domain.repositories.uow import IUnitOfWork
 from app.interfaces.schemas.session import FileReadResponse, ShellReadResponse
 
@@ -18,11 +22,13 @@ class SessionService:
             self,
             uow_factory: Callable[[], IUnitOfWork],
             sandbox_cls: Type[Sandbox],
+            tasks: SessionTasks,
     ) -> None:
         """构造函数，完成会话服务初始化"""
         self._uow_factory = uow_factory
         self._uow = uow_factory()
         self._sandbox_cls = sandbox_cls
+        self._tasks = tasks
 
     async def create_session(self, user_id: str) -> Session:
         """创建一个空白的新任务会话"""
@@ -48,7 +54,7 @@ class SessionService:
         """清空指定会话未读消息数"""
         logger.info(f"清除会话[{session_id}]未读消息数")
         async with self._uow:
-            session = await self._uow.session.get_by_id(session_id)
+            session = await self._uow.session.get_by_id(session_id, include_events=False)
             if not session:
                 raise NotFoundError(f"会话[{session_id}]不存在")
             self._ensure_session_owner(session, user_id)
@@ -58,17 +64,40 @@ class SessionService:
         """根据传递的会话id删除任务会话"""
         # 1.先检查会话是否存在
         logger.info(f"正在删除会话, 会话id: {session_id}")
+        async with self._tasks.lock(session_id):
+            await self.require_session(session_id, user_id)
+            await self._tasks.stop(session_id)
+            async with self._uow:
+                await self._uow.session.delete_by_id(session_id)
+        logger.info(f"删除会话[{session_id}]成功")
+
+    async def require_session(self, session_id: str, user_id: str) -> None:
         async with self._uow:
-            session = await self._uow.session.get_by_id(session_id)
+            session = await self._uow.session.get_by_id(session_id, include_events=False)
         if not session:
-            logger.error(f"会话[{session_id}]不存在, 删除失败")
-            raise NotFoundError(f"会话[{session_id}]不存在, 删除失败")
+            raise NotFoundError("该会话不存在，请核实后重试")
         self._ensure_session_owner(session, user_id)
 
-        # 2.根据传递的会话id删除会话
-        async with self._uow:
-            await self._uow.session.delete_by_id(session_id)
-        logger.info(f"删除会话[{session_id}]成功")
+    async def stop_session(self, session_id: str, user_id: str) -> None:
+        async with self._tasks.lock(session_id):
+            await self.require_session(session_id, user_id)
+            await self._tasks.stop(session_id)
+
+    async def stream_events(self, session_id: str, user_id: str, after: int) -> AsyncIterator[BaseEvent]:
+        while True:
+            async with self._uow:
+                snapshot = await self._uow.session.get_timeline(session_id, user_id, after)
+            if snapshot is None:
+                return
+
+            status, events = snapshot
+            for event in events:
+                after = event.sequence
+                yield event
+
+            if status != SessionStatus.RUNNING:
+                return
+            await asyncio.sleep(0.25)
 
     async def get_session(self, session_id: str, user_id: str) -> Session:
         """获取指定会话详情信息"""
@@ -82,7 +111,7 @@ class SessionService:
         """根据传递的会话id获取指定会话的文件列表信息"""
         logger.info(f"获取指定会话[{session_id}]下的文件列表信息")
         async with self._uow:
-            session = await self._uow.session.get_by_id(session_id)
+            session = await self._uow.session.get_by_id(session_id, include_events=False)
         if not session:
             raise RuntimeError(f"当前会话不存在[{session_id}], 请核实后重试")
         self._ensure_session_owner(session, user_id)

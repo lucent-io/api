@@ -18,8 +18,23 @@ class SessionRepository(Protocol):
         """获取所有会话列表信息"""
         ...
 
-    async def get_by_id(self, session_id: str) -> Optional[Session]:
+    async def get_by_id(self, session_id: str, *, include_events: bool = True) -> Optional[Session]:
         """根据传递的会话id查询会话"""
+        ...
+
+    async def get_timeline(
+            self, session_id: str, user_id: str, after: int,
+    ) -> Optional[tuple[SessionStatus, List[BaseEvent]]]:
+        """Read the committed events after a cursor along with their session status."""
+        ...
+
+    async def assign_task(self, session_id: str, task_id: str) -> None:
+        ...
+
+    async def assign_sandbox(self, session_id: str, sandbox_id: str) -> None:
+        ...
+
+    async def get_running_ids(self) -> List[str]:
         ...
 
     async def delete_by_id(self, session_id: str) -> None:

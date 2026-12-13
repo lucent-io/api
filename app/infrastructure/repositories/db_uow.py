@@ -69,10 +69,6 @@ class DBUnitOfWork(IUnitOfWork):
                 elif not _exc_type:
                     await _session.commit()
                 # 如果是CancelledError导致的退出，跳过commit/rollback，直接close
-            except asyncio.CancelledError:
-                logger.warning("UoW提交/回滚操作被取消(可能是客户端断开连接)")
-            except Exception as e:
-                logger.warning(f"UoW提交/回滚操作失败: {e}")
             finally:
                 try:
                     if _session:

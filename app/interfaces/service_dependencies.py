@@ -8,6 +8,7 @@ from app.application.services.app_config_service import AppConfigService
 from app.application.services.auth_service import AuthService
 from app.application.services.file_service import FileService
 from app.application.services.session_service import SessionService
+from app.application.services.session_tasks import session_tasks
 from app.application.services.status_service import StatusService
 from app.domain.external.file_storage import FileStorage
 from app.domain.models.user import User
@@ -19,13 +20,11 @@ from app.infrastructure.external.json_parser.repair_json_parser import RepairJSO
 from app.infrastructure.external.llm.openai_llm import OpenAILLM
 from app.infrastructure.external.sandbox.docker_sandbox import DockerSandbox
 from app.infrastructure.external.search.bing_search import BingSearchEngine
-from app.infrastructure.external.task.redis_stream_task import RedisStreamTask
 from app.infrastructure.repositories.file_app_config_repository import FileAppConfigRepository
 from app.domain.services.memory.episodic_memory_service import EpisodicMemoryService
 from app.domain.services.memory.memory_budget import MemoryCompactor
 from app.domain.services.memory.memory_summarizer import MemorySummarizer
 from app.infrastructure.external.embedder.openai_embedder import OpenAIEmbedder
-from app.infrastructure.memory.db_memory_batch_writer import DBMemoryBatchWriter
 from app.infrastructure.storage.cos import Cos, get_cos
 from app.infrastructure.storage.postgres import get_db_session, get_uow
 from app.infrastructure.storage.redis import RedisClient, get_redis
@@ -34,22 +33,6 @@ from app.interfaces.auth import get_current_user
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
-
-# 全局 MemoryBatchWriter 单例(延迟初始化)
-_memory_batch_writer: DBMemoryBatchWriter | None = None
-
-
-def get_memory_batch_writer() -> DBMemoryBatchWriter:
-    """获取记忆批量写入器单例"""
-    global _memory_batch_writer
-    if _memory_batch_writer is None:
-        _memory_batch_writer = DBMemoryBatchWriter(
-            uow_factory=get_uow,
-            batch_size=10,
-            flush_interval=3.0,
-        )
-    return _memory_batch_writer
-
 
 def get_app_config_service(
         current_user: User = Depends(get_current_user),
@@ -104,7 +87,7 @@ def get_file_service(file_storage: FileStorage = Depends(get_file_storage)) -> F
 
 
 def get_session_service() -> SessionService:
-    return SessionService(uow_factory=get_uow, sandbox_cls=DockerSandbox)
+    return SessionService(uow_factory=get_uow, sandbox_cls=DockerSandbox, tasks=session_tasks)
 
 
 async def get_agent_service(
@@ -136,11 +119,10 @@ async def get_agent_service(
         mcp_config=app_config.mcp_config,
         a2a_config=app_config.a2a_config,
         sandbox_cls=DockerSandbox,
-        task_cls=RedisStreamTask,
+        tasks=session_tasks,
         json_parser=RepairJSONParser(),
         search_engine=BingSearchEngine(),
         file_storage=file_storage,
-        memory_batch_writer=get_memory_batch_writer(),
         memory_compactor=memory_compactor,
         episodic_memory_service=episodic_memory_service,
     )

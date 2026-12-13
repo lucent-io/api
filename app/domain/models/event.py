@@ -34,6 +34,7 @@ class ToolEventStatus(str, Enum):
 class BaseEvent(BaseModel):
     """基础事件类型"""
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))  # 事件id
+    sequence: int = Field(default=0, exclude=True)
     type: Literal[""] = ""  # 事件的类型
     created_at: datetime = Field(default_factory=datetime.now)  # 事件创建时间
 
@@ -135,6 +136,14 @@ class DoneEvent(BaseEvent):
     type: Literal["done"] = "done"
 
 
+class StoppedEvent(BaseEvent):
+    """The user stopped the task before it completed."""
+    type: Literal["stopped"] = "stopped"
+
+
+TerminalEvent = DoneEvent | ErrorEvent | WaitEvent | StoppedEvent
+
+
 # 定义应用事件类型声明
 Event = Annotated[
     Union[
@@ -146,6 +155,7 @@ Event = Annotated[
         WaitEvent,
         ErrorEvent,
         DoneEvent,
+        StoppedEvent,
     ],
     Field(discriminator="type"),
 ]

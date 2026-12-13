@@ -163,6 +163,8 @@ class ReActAgent(BaseAgent):
 
                 # 14.返回子步骤对应事件
                 yield StepEvent(step=step, status=StepEventStatus.FAILED)
+                yield event
+                return
 
             # 15.其他场景将事件直接返回
             yield event

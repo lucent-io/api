@@ -1,21 +1,18 @@
 import logging
-import time
 from typing import AsyncGenerator, Optional, Callable
 
 from app.domain.external.browser import Browser
 from app.domain.external.json_parser import JSONParser
 from app.domain.external.llm import LLM
-from app.domain.external.memory_batch_writer import MemoryBatchWriter
 from app.domain.external.sandbox import Sandbox
 from app.domain.external.search import SearchEngine
 from app.domain.services.memory.episodic_memory_service import EpisodicMemoryService
 from app.domain.services.memory.memory_budget import MemoryCompactor
 from app.domain.models.app_config import AgentConfig
 from app.domain.models.event import BaseEvent, PlanEvent, PlanEventStatus, TitleEvent, MessageEvent
-from app.domain.models.event import DoneEvent
+from app.domain.models.event import DoneEvent, ErrorEvent
 from app.domain.models.message import Message
 from app.domain.models.plan import Plan, Step, ExecutionStatus
-from app.domain.models.session import SessionStatus
 from app.domain.services.agents.planner import PlannerAgent
 from app.domain.services.agents.react import ReActAgent
 from app.domain.services.tools.a2a import A2ATool
@@ -46,7 +43,6 @@ class PlannerReActFlow(BaseFlow):
             search_engine: SearchEngine,  # 搜索引擎
             mcp_tool: MCPTool,  # mcp工具
             a2a_tool: A2ATool,  # a2a远程agent
-            memory_batch_writer: MemoryBatchWriter | None = None,  # 记忆批量写入器
             memory_compactor: MemoryCompactor | None = None,  # 记忆压缩器（token 预算）
             episodic_memory_service: EpisodicMemoryService | None = None,  # 情景记忆服务
     ) -> None:
@@ -58,7 +54,6 @@ class PlannerReActFlow(BaseFlow):
         self._agent_config = agent_config  # 保存Agent配置，供超时/提前完成等逻辑使用
         self.status = FlowStatus.IDLE
         self.plan: Optional[Plan] = None
-        self._start_time: Optional[float] = None
 
         # 2.初始化Agent预设工具列表
         tools = [
@@ -79,7 +74,6 @@ class PlannerReActFlow(BaseFlow):
             llm=llm,
             json_parser=json_parser,
             tools=tools,
-            memory_batch_writer=memory_batch_writer,
             memory_compactor=memory_compactor,
             episodic_memory_service=episodic_memory_service,
         )
@@ -93,7 +87,6 @@ class PlannerReActFlow(BaseFlow):
             llm=llm,
             json_parser=json_parser,
             tools=tools,
-            memory_batch_writer=memory_batch_writer,
             memory_compactor=memory_compactor,
             episodic_memory_service=episodic_memory_service,
         )
@@ -102,7 +95,7 @@ class PlannerReActFlow(BaseFlow):
         # 5.记忆依赖（情景记忆写入用）
         self._episodic_memory_service = episodic_memory_service
 
-    async def invoke(self, message: Message) -> AsyncGenerator[BaseEvent, None]:
+    async def invoke(self, message: Message, *, resume: bool = False) -> AsyncGenerator[BaseEvent, None]:
         """传递消息，运行流，在六中调用planner&react智能体组合完成任务并返回对应事件"""
         # 1.调用会话仓库查询会话是否存在
         async with self._uow:
@@ -110,35 +103,12 @@ class PlannerReActFlow(BaseFlow):
         if not session:
             raise ValueError(f"会话[{self._session_id}]不存在, 请核实后尝试")
 
-        # 2.判断会话的状态是不是空闲
-        #   如果不是则有可能有两种状态
-        #    - 任务未结束，还在运行，但是用户又传递一条消息
-        #    - Agent在等待人类输入，这时候人类输入了
-        #   这时候均需要处理历史消息列表，避免AI(工具调用消息)后直接接上人类消息
-        if session.status != SessionStatus.PENDING:
-            logger.debug(f"会话[{self._session_id}]未处于空闲状态，回滚数据确保消息列表格式正确")
-            await self.planner.roll_back(message)
-            await self.react.roll_back(message)
-
-        # 3.如果会话状态等于运行中，则流需要重新规划内容/plan
-        if session.status == SessionStatus.RUNNING:
-            logger.debug(f"会话[{self._session_id}]处于运行状态并传递了新消息")
-            self.status = FlowStatus.PLANNING
-
-        # 4.如果会话状态等于等待人类输入，则需要修改流的状态为执行中
-        if session.status == SessionStatus.WAITING:
-            logger.debug(f"会话[{self._session_id}]处于等待状态并传递了新消息")
-            self.status = FlowStatus.EXECUTING
-
-        # 5.更新会话状态为运行中
-        async with self._uow:
-            await self._uow.session.update_status(self._session_id, SessionStatus.RUNNING)
-
-        # 5.1 记录任务开始时间，用于任务级超时检查
-        self._start_time = time.time()
-
-        # 6.获取当前会话中最新事件
-        self.plan = session.get_latest_plan()
+        await self.planner.roll_back(message)
+        await self.react.roll_back(message)
+        self.plan = session.get_latest_plan() if resume else None
+        self.status = FlowStatus.EXECUTING if self.plan else FlowStatus.PLANNING
+        if self.plan:
+            yield PlanEvent(status=PlanEventStatus.UPDATED, plan=self.plan)
         logger.info(f"Planner&ReAct流接收消息: {message.message[:50]}...")
 
         # 7.定义当前正在执行的子步骤
@@ -146,23 +116,6 @@ class PlannerReActFlow(BaseFlow):
 
         # 8.创建死循环执行任务，根据流的不同状态执行不同的操作
         while True:
-            # 8.1 检查任务是否超时
-            if self._start_time is not None:
-                elapsed = time.time() - self._start_time
-                if elapsed > self._agent_config.task_timeout_seconds:
-                    logger.error(
-                        f"Planner&ReAct流任务超时，已运行 {elapsed:.1f}s，"
-                        f"超过 {self._agent_config.task_timeout_seconds}s，强制终止"
-                    )
-                    self.plan.status = ExecutionStatus.FAILED
-                    self.plan.error = f"任务执行超过 {self._agent_config.task_timeout_seconds} 秒，已终止"
-                    self.status = FlowStatus.COMPLETED
-                    yield ErrorEvent(
-                        error=f"任务执行超过 {self._agent_config.task_timeout_seconds} 秒，已终止"
-                    )
-                    yield PlanEvent(status=PlanEventStatus.COMPLETED, plan=self.plan)
-                    break
-
             # 9.如果流的状态为空闲，则只需要将状态修改为规划中
             if self.status == FlowStatus.IDLE:
                 logger.info(f"Planner&ReAct流状态从{FlowStatus.IDLE}变成{FlowStatus.PLANNING}")
@@ -191,7 +144,8 @@ class PlannerReActFlow(BaseFlow):
                 # 16.判断计划是否生成，步骤是否正常
                 if not self.plan or len(self.plan.steps) == 0:
                     logger.info(f"Planner&ReAct流创建计划失败或无子步骤")
-                    self.status = FlowStatus.COMPLETED
+                    yield ErrorEvent(error="没有生成可执行的计划，请重试。")
+                    return
             elif self.status == FlowStatus.EXECUTING:
                 # 17.流的状态为执行中，先将计划状态调整为运行中，同时调用执行Agent完成每个子步骤
                 self.plan.status = ExecutionStatus.RUNNING
@@ -222,6 +176,9 @@ class PlannerReActFlow(BaseFlow):
                         goal_satisfied = await self._check_goal_satisfied(self.plan, step)
                         if goal_satisfied:
                             logger.info("全局目标已提前达成，跳过剩余步骤并进入总结")
+                            for remaining_step in remaining_steps:
+                                remaining_step.status = ExecutionStatus.SKIPPED
+                            yield PlanEvent(status=PlanEventStatus.UPDATED, plan=self.plan)
                             self.status = FlowStatus.SUMMARIZING
                             continue
 
